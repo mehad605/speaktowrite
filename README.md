@@ -68,6 +68,9 @@ Go to **Settings → Accessibility → Speak to Write** and toggle it on. This i
 
 After enabling, a green pill-shaped button appears on your screen. Drag it anywhere. Tap the **mic** side to start/stop recording. Tap the **arrow** side to switch models on the fly.
 
+> [!TIP]
+> **RealmeUI / ColorOS / MIUI / OneUI users:** Even after granting Battery Optimisation exemption, some OEM ROMs block background foreground services by default. If the app shows a **Background Activity Restricted** warning under Setup, tap it → **Battery usage → Allow background activity** so the floating mic stays alive reliably.
+
 ---
 
 ## Features
@@ -158,6 +161,7 @@ Install directly to a connected phone:
 
 | Doc | What's in it |
 |---|---|
+| [AGENTS.md](AGENTS.md) | AI agent & contributor rules, build/test commands, and hard invariants never to break |
 | [docs/architecture.md](docs/architecture.md) | How every system component works, why it was chosen, and what alternatives were considered |
 | [docs/how-it-works.md](docs/how-it-works.md) | End-to-end flow diagram and component walkthrough |
 | [docs/permissions.md](docs/permissions.md) | Every permission explained, with privacy guarantees |
