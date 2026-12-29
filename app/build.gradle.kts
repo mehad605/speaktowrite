@@ -42,8 +42,8 @@ android {
         applicationId = "com.mhm.speaktowrite"
         minSdk = 24
         targetSdk = 36
-        versionCode = envVersionCode ?: 2
-        versionName = envVersionName ?: "1.0.1"
+        versionCode = envVersionCode ?: 1002000
+        versionName = envVersionName ?: "1.2.0"
     }
 
     signingConfigs {
@@ -148,6 +148,6 @@ dependencies {
   implementation("com.squareup.okhttp3:okhttp:4.12.0")
   implementation("org.apache.commons:commons-compress:1.27.1")
   
-  // Sherpa-onnx
-  implementation(files("libs/sherpa-onnx-1.10.42.aar"))
+  // Sherpa-onnx (v2.0.4 static-linked ORT 1.28.2 for lower binary size and full 2026 model support)
+  implementation(files("libs/sherpa-onnx-static-link-onnxruntime-2.0.4.aar"))
 }

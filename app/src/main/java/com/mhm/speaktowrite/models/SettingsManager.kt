@@ -22,8 +22,12 @@ class SettingsManager(private val context: Context) {
         set(value) = prefs.edit().putBoolean("cleanup_enabled", value).apply()
 
     var selectedAiModel: String
-        get() = prefs.getString("selected_ai_model", "gemini-1.5-flash") ?: "gemini-1.5-flash"
+        get() = prefs.getString("selected_ai_model", "gemini-2.5-flash") ?: "gemini-2.5-flash"
         set(value) = prefs.edit().putString("selected_ai_model", value).apply()
+
+    var asrLanguage: String
+        get() = prefs.getString("asr_language", "en") ?: "en"
+        set(value) = prefs.edit().putString("asr_language", value).apply()
 
     var deletedPromptIds: Set<String>
         get() = prefs.getStringSet("deleted_prompt_ids", emptySet()) ?: emptySet()

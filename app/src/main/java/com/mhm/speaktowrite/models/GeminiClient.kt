@@ -18,15 +18,18 @@ object GeminiClient {
             try {
                 if (apiKey.isBlank()) return@withContext Result.failure(Exception("API Key is empty"))
                 
-                val url = "https://generativelanguage.googleapis.com/v1beta/models?key=$apiKey"
-                val request = Request.Builder().url(url).get().build()
-                
-                val response = client.newCall(request).execute()
-                val body = response.body?.string() ?: ""
-                
-                if (!response.isSuccessful) {
-                    return@withContext Result.failure(Exception("HTTP ${response.code}"))
-                }
+                val url = "https://generativelanguage.googleapis.com/v1beta/models"
+                val request = Request.Builder()
+                    .url(url)
+                    .addHeader("x-goog-api-key", apiKey)
+                    .get()
+                    .build()
+
+                client.newCall(request).execute().use { response ->
+                    val body = response.body?.string() ?: ""
+                    if (!response.isSuccessful) {
+                        return@withContext Result.failure(Exception("HTTP ${response.code}"))
+                    }
                 
                 val obj = JSONObject(body)
                 val modelsArray = obj.getJSONArray("models")
@@ -62,6 +65,7 @@ object GeminiClient {
                     }
                 }
                 Result.success(resultList)
+                }
             } catch (e: Exception) {
                 Result.failure(e)
             }

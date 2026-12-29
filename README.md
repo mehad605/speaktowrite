@@ -53,7 +53,7 @@ Not sure? Install `arm64-v8a`. If it says "App not installed", try `armeabi-v7a`
 
 The app ships without a model to keep the APK small. On first launch, tap **Download** next to any model. Recommended starting point:
 
-> **Moonshine Tiny** (~103 MB) — fast, accurate, English
+> **Moonshine v2 Tiny** (~29 MB) — ultra-fast `.ort` model, ideal for low-RAM devices (4 GB RAM+)
 
 A full list of available models with size and accuracy tradeoffs is in [Architecture → Model Management](docs/architecture.md#5-model-management-pipeline).
 
@@ -143,7 +143,7 @@ Install directly to a connected phone:
 | Language | Kotlin 2.3 | Coroutines, null safety, concise syntax |
 | UI | Jetpack Compose + Material 3 | Declarative, no XML boilerplate |
 | Overlay | Android `WindowManager` (Views) | Compose can't attach to `WindowManager` without an Activity host |
-| Speech | [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) | Multi-model, offline, Apache 2.0, official AAR |
+| Speech | [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) v2.0.4 | Static-linked ORT 1.28.2, multi-model, Apache 2.0, live streaming + `.ort` support |
 | Networking | OkHttp 4 | Resumable downloads via `Range` headers |
 | Archive | Apache Commons Compress | `.tar.bz2` support (JDK stdlib has none) |
 | AI Polish | Gemini API (REST) | Low latency, free tier, optional |
@@ -172,10 +172,14 @@ app/src/main/java/com/mhm/speaktowrite/
 ├── SpeakToWriteAccessibilityService.kt     # Core service: overlay, recording, injection
 ├── ServiceLogger.kt                        # Persistent rotating log for diagnostics
 ├── models/
-│   ├── TranscriberManager.kt               # Singleton: owns the loaded model
-│   ├── LocalTranscriber.kt                 # sherpa-onnx wrapper
-│   ├── ModelDownloader.kt                  # Resumable download + tar.bz2 extraction
+│   ├── TranscriberManager.kt               # Singleton: low-RAM cache & lifecycle
+│   ├── DevicePerformanceProfile.kt         # Big-core thread count & ORT prepack config
+│   ├── ModelDetector.kt                    # Universal sherpa-onnx 2.0.4 topology detector
+│   ├── AudioTrimUtil.kt                    # Zero-overhead offline silence trimmer
+│   ├── LocalTranscriber.kt                 # sherpa-onnx wrapper (streaming + offline)
+│   ├── ModelDownloader.kt                  # Resumable download + atomic tar.bz2 extraction
 │   ├── ModelImporter.kt                    # Import models from local storage
+│   ├── LocalVoiceCommandProcessor.kt       # Voice commands & custom-word fallback
 │   ├── GeminiClient.kt                     # Optional AI post-processing
 │   ├── PostProcessor.kt                    # Prompt preset logic
 │   └── SettingsManager.kt                  # SharedPreferences wrapper

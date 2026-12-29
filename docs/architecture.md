@@ -245,11 +245,15 @@ Models are distributed as `.tar.bz2` archives from the [k2-fsa/sherpa-onnx GitHu
 
 | Model | Size | Speed | Accuracy | Languages |
 |---|---|---|---|---|
-| Parakeet 110M | ~100 MB | ⚡⚡⚡ Fastest | Good | English |
-| Moonshine Tiny | ~103 MB | ⚡⚡⚡ Fast | Very Good | English |
-| Whisper Base | ~199 MB | ⚡⚡ Medium | Very Good | English |
-| Parakeet 0.6B | ~465 MB | ⚡ Slower | Best | English |
-| Zipformer Bangla | ~83 MB | ⚡⚡⚡ Fast | Good | Bengali |
+| Moonshine v2 Tiny (`.ort`) | ~29 MB | ⚡⚡⚡ Fastest | Very Good | English (Recommended for 4 GB RAM) |
+| Zipformer Kroko EN | ~55 MB | ⚡⚡⚡ Live Streaming | Good | English |
+| Zipformer Bangla | ~83 MB | ⚡⚡⚡ Live Streaming | Good | Bengali |
+| Dolphin Base | ~77 MB | ⚡⚡⚡ Fast | Good | 40+ Languages |
+| Parakeet 110M | ~100 MB | ⚡⚡⚡ Fast | Very Good | English |
+| SenseVoice Int8 | ~158 MB | ⚡⚡⚡ Fast | Very Good | ZH / EN / JA / KO / YUE |
+| Canary 180M Flash | ~147 MB | ⚡⚡ Medium | Very Good | EN / ES / DE / FR |
+| Parakeet 0.6B Int4 | ~174 MB | ⚡ Slower | Best | English (6 GB+ RAM recommended) |
+| Whisper Base EN | ~199 MB | ⚡⚡ Medium | Very Good | English (6 GB+ RAM recommended) |
 
 You can also **import a custom model** from local storage — any sherpa-onnx compatible model folder works.
 

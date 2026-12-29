@@ -1,10 +1,24 @@
 package com.mhm.speaktowrite.models
 
 object LocalVoiceCommandProcessor {
-    fun process(input: String, customWords: List<CustomWord> = emptyList()): String {
+    fun process(
+        input: String,
+        customWords: List<CustomWord> = emptyList(),
+        applyCustomWordFallback: Boolean = false
+    ): String {
         var text = input
 
-        // Custom words are now handled by Sherpa-ONNX hotwords natively.
+        // Deterministic fallback for models without native sherpa-onnx hotword biasing
+        // (Moonshine, SenseVoice, Whisper, CTC). Case-insensitive whole-word normalization.
+        if (applyCustomWordFallback && customWords.isNotEmpty()) {
+            for (cw in customWords) {
+                val target = cw.word.trim()
+                if (target.isBlank()) continue
+                val escapedPattern = Regex.escape(target)
+                val escapedReplacement = Regex.escapeReplacement(target)
+                text = text.replace(Regex("(?i)\\b$escapedPattern\\b"), escapedReplacement)
+            }
+        }
 
         // Formatting
         val formatting = mapOf(
@@ -72,18 +86,12 @@ object LocalVoiceCommandProcessor {
         text = text.replace(Regex(" +([.,?!:;])"), "$1")
 
         // Deduplicate redundant trailing punctuation (e.g., "?." -> "?", "!,." -> "!")
-        // 1. Question or exclamation marks absorb following commas or periods
         text = text.replace(Regex("([?!])[.,]+"), "$1")
-        
-        // 2. Periods after commas, or commas after periods absorb into the first one
         text = text.replace(Regex(",\\.+"), ",")
         text = text.replace(Regex("\\.,+"), ".")
-        
-        // 3. Collapse multiple identical commas or periods
         text = text.replace(Regex(",{2,}"), ",")
         text = text.replace(Regex("\\.{2,}"), ".")
 
         return text
     }
 }
-

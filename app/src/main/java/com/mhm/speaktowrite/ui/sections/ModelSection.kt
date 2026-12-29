@@ -61,6 +61,7 @@ fun ModelSection(
     customModels: List<Model>,
     downloaders: Map<Model, ModelDownloader>,
     selectedLocalModel: String?,
+    isLowRamDevice: Boolean = false,
     isImporting: Boolean,
     onImportClick: () -> Unit,
     onHelpClick: () -> Unit,
@@ -107,7 +108,11 @@ fun ModelSection(
 
             ModelRow(
                 name = if (isCustom) "Custom · ${model.name.take(14)}" else model.name,
-                sizeText = if (isCustom) "Imported" else "${model.sizeMb} MB",
+                sizeText = when {
+                    isCustom -> "Imported"
+                    isLowRamDevice && !model.lowRamSafe -> "${model.subtitle ?: "${model.sizeMb} MB"} · High RAM"
+                    else -> model.subtitle ?: "${model.sizeMb} MB"
+                },
                 state = state,
                 selected = selectedLocalModel == model.archive,
                 onSelect = { onSelect(model.archive) },

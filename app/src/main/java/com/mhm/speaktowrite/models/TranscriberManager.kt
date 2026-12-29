@@ -4,34 +4,30 @@ import android.content.Context
 import com.mhm.speaktowrite.ServiceLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import java.io.File
 
 object TranscriberManager {
     private const val TAG = "TranscriberManager"
 
-    private const val MAX_CACHED_MODELS = 2
-    private val transcriberCache = object : java.util.LinkedHashMap<String, LocalTranscriber>(MAX_CACHED_MODELS, 0.75f, true) {
-        override fun removeEldestEntry(eldest: Map.Entry<String, LocalTranscriber>): Boolean {
-            if (size > MAX_CACHED_MODELS) {
-                ServiceLogger.i(TAG, "Evicting model from cache to save RAM: ${eldest.key}")
-                eldest.value.release()
-                return true
-            }
-            return false
-        }
-    }
+    // On <= 4.5 GB RAM devices (e.g., Realme Narzo 20), keep strictly 1 recognizer
+    // in memory and release BEFORE loading the next to avoid 2x-3x OOM spikes.
+    private val transcriberCache = LinkedHashMap<String, LocalTranscriber>(2, 0.75f, true)
+    private val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var loadJob: Job? = null
+    private var reloadJob: Job? = null
 
     val transcriber: LocalTranscriber?
         get() = synchronized(transcriberCache) { currentModel.value?.let { transcriberCache[it] } }
+
     val isLoading = MutableStateFlow(false)
     val currentModel = MutableStateFlow<String?>(null)
 
-    /** Exposes the last model-load failure reason, or null when healthy. */
     private val _loadError = MutableStateFlow<String?>(null)
     val loadError: StateFlow<String?> = _loadError
 
@@ -46,64 +42,81 @@ object TranscriberManager {
 
     fun loadModel(context: Context, modelName: String) {
         val alreadyLoaded = synchronized(transcriberCache) { transcriberCache.containsKey(modelName) }
-        
         if (currentModel.value == modelName && alreadyLoaded) {
             ServiceLogger.d(TAG, "loadModel($modelName) skipped — already active")
             return
         }
 
-        // Save to prefs immediately so UI knows what's selected
         context.getSharedPreferences("speaktowrite_prefs", Context.MODE_PRIVATE)
             .edit().putString("selected_model", modelName).apply()
         currentModel.value = modelName
 
         if (alreadyLoaded) {
-            // Model is already in RAM (LRU cache hit). Instant switch.
             ServiceLogger.i(TAG, "loadModel($modelName) — INSTANT SWITCH from cache")
-            // A quick read to update LRU access order
             synchronized(transcriberCache) { transcriberCache[modelName] }
             return
         }
 
-        executeModelLoad(context, modelName)
+        executeModelLoad(context.applicationContext, modelName)
     }
-
-    private var reloadJob: Job? = null
 
     fun reloadModel(context: Context) {
         val current = currentModel.value ?: return
         reloadJob?.cancel()
-        reloadJob = CoroutineScope(Dispatchers.Main).launch {
+        val appCtx = context.applicationContext
+        reloadJob = managerScope.launch {
             delay(1500)
-            // Do NOT remove the old model from the cache yet. 
-            // We want to seamlessly hot-swap it once the new one is fully loaded.
-            executeModelLoad(context, current)
+            executeModelLoad(appCtx, current)
         }
     }
 
-    private fun executeModelLoad(context: Context, modelName: String) {
-        ServiceLogger.i(TAG, "loadModel($modelName) starting")
+    fun releaseAll() {
+        synchronized(transcriberCache) {
+            transcriberCache.values.forEach { it.release() }
+            transcriberCache.clear()
+        }
+    }
+
+    private fun executeModelLoad(appCtx: Context, modelName: String) {
+        loadJob?.cancel()
+        val profile = DevicePerformanceProfile.inspect(appCtx)
+        ServiceLogger.i(
+            TAG,
+            "loadModel($modelName) starting (ram=${profile.totalRamMb}MB lowRam=${profile.isLowRamDevice} threads=${profile.optimalThreads})"
+        )
 
         isLoading.value = true
         _loadError.value = null
 
-        // NOTE: This scope is intentionally independent — model loading should
-        // continue even if the AccessibilityService restarts mid-load.
-        CoroutineScope(Dispatchers.IO).launch {
+        loadJob = managerScope.launch {
             try {
-                val newTranscriber = LocalTranscriber.create(context, modelName)
-                if (newTranscriber != null) {
-                    val oldTranscriber: LocalTranscriber?
-                    synchronized(transcriberCache) {
-                        oldTranscriber = transcriberCache.put(modelName, newTranscriber)
+                // On low-RAM devices, release any previous recognizer BEFORE allocating
+                // the new ONNX Runtime sessions so peak RSS never doubles.
+                if (profile.releaseBeforeLoad) {
+                    val toRelease = synchronized(transcriberCache) {
+                        val copy = transcriberCache.values.toList()
+                        transcriberCache.clear()
+                        copy
                     }
-                    // Release the old transcriber only AFTER the new one has safely taken its place
-                    oldTranscriber?.release()
-                    ServiceLogger.i(TAG, "loadModel($modelName) SUCCESS")
-                } else {
-                    throw Exception("Failed to instantiate model")
+                    toRelease.forEach { it.release() }
                 }
+
+                val newTranscriber = LocalTranscriber.create(appCtx, modelName)
+                    ?: throw IllegalStateException("Failed to instantiate model")
+
+                val evicted = mutableListOf<LocalTranscriber>()
+                synchronized(transcriberCache) {
+                    transcriberCache.put(modelName, newTranscriber)?.let { evicted.add(it) }
+                    while (transcriberCache.size > profile.maxCachedModels) {
+                        val eldestKey = transcriberCache.entries.firstOrNull { it.key != modelName }?.key
+                            ?: break
+                        transcriberCache.remove(eldestKey)?.let { evicted.add(it) }
+                    }
+                }
+                evicted.forEach { it.release() }
+                ServiceLogger.i(TAG, "loadModel($modelName) SUCCESS")
             } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
                 val reason = "${e.javaClass.simpleName}: ${e.message}"
                 ServiceLogger.e(TAG, "loadModel($modelName) FAILED — $reason", e)
                 _loadError.value = reason
@@ -113,11 +126,6 @@ object TranscriberManager {
         }
     }
 
-    /**
-     * Returns all installed models as (archiveName, displayName) pairs.
-     * Catalog models get their friendly name; custom/imported models get
-     * their directory name (truncated).
-     */
     fun getInstalledModels(context: Context): List<Pair<String, String>> {
         val modelsRoot = File(context.filesDir, "models")
         if (!modelsRoot.exists()) return emptyList()

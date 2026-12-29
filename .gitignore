@@ -8,6 +8,7 @@ build/
 **/build/
 *.apk
 *.aar
+!app/libs/*.aar
 *.ap_
 *.dex
 *.class

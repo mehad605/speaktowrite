@@ -144,7 +144,8 @@ fun MainScreen(modifier: Modifier = Modifier) {
     var selectedPromptId by remember { mutableStateOf(settingsManager.selectedPromptId) }
     var sliderIsLeftEdge by remember { mutableStateOf(settingsManager.sliderIsLeftEdge) }
     var sliderOpacity by remember { mutableStateOf(settingsManager.sliderOpacity) }
-    var aiModels by remember { mutableStateOf(listOf("gemini-1.5-flash", "gemini-1.5-pro", "gemini-1.0-pro")) }
+    var aiModels by remember { mutableStateOf(listOf("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash")) }
+    val deviceProfile = remember { com.mhm.speaktowrite.models.DevicePerformanceProfile.inspect(context) }
     var isCheckingKey by remember { mutableStateOf(false) }
     var isValidKey by remember { mutableStateOf<Boolean?>(null) }
     var expandedModelDropdown by remember { mutableStateOf(false) }
@@ -434,6 +435,7 @@ fun MainScreen(modifier: Modifier = Modifier) {
                     customModels = customModels,
                     downloaders = downloaders,
                     selectedLocalModel = selectedLocalModel,
+                    isLowRamDevice = deviceProfile.isLowRamDevice,
                     isImporting = isImportingModel,
                     onImportClick = { importLauncher.launch("*/*") },
                     onHelpClick = { showHelpDialog = true },

@@ -41,15 +41,17 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import android.content.ClipData
 import android.content.ClipboardManager
+import com.mhm.speaktowrite.models.LocalTranscriber
+import com.mhm.speaktowrite.models.SettingsManager
 import com.mhm.speaktowrite.models.TranscriberManager
-import java.io.ByteArrayOutputStream
-import kotlin.concurrent.thread
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 
 class SpeakToWriteAccessibilityService : AccessibilityService() {
@@ -113,7 +115,7 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
     // TRANSCRIBING → mic teal, arrow hidden, tap shows "wait" toast
     // LOADING_MODEL→ mic grey, arrow hidden, tap shows "loading" toast
     private enum class State { IDLE, RECORDING, TRANSCRIBING, LOADING_MODEL }
-    private var state = State.IDLE
+    @Volatile private var state = State.IDLE
 
     private enum class SliderState { COLLAPSED, EXPANDED }
     private var sliderState = SliderState.COLLAPSED
@@ -139,9 +141,13 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
 
     private enum class DropdownType { MODELS, PROMPTS }
 
-    // ── Audio ───────────────────────────────────────────────────────────
-    private var audioRecord: AudioRecord? = null
-    private var pcmStream: ByteArrayOutputStream? = null
+    // ── Audio & Settings ────────────────────────────────────────────────
+    private val settingsManager by lazy { SettingsManager(this) }
+    private val isCapturing = AtomicBoolean(false)
+    private var offlineSamplesDeferred: CompletableDeferred<FloatArray>? = null
+    private var streamingJob: Job? = null
+    private var activeStreamingSession: LocalTranscriber.StreamingSession? = null
+    private var activeStreamingChannel: Channel<FloatArray>? = null
     private val handler = Handler(Looper.getMainLooper())
 
     // ── Model loading observer ──────────────────────────────────────────
@@ -257,6 +263,12 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
         } catch (e: Exception) {
             ServiceLogger.w(TAG, "stopForeground failed: ${e.message}")
         }
+        // Stop any active recording cleanly before tearing down coroutines.
+        isCapturing.set(false)
+        activeStreamingChannel?.close()
+        activeStreamingSession?.cancel()
+        activeStreamingSession = null
+        activeStreamingChannel = null
         // Cancel ALL coroutines tied to this service instance
         serviceJob.cancel()
         observeJob?.cancel()
@@ -329,7 +341,7 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
         isTransitioning = true
         removeDropdown()
 
-        val settings = com.mhm.speaktowrite.models.SettingsManager(this)
+        val settings = settingsManager
         val isLeftEdge = settings.sliderIsLeftEdge
 
         val micSize = (MIC_DP * dp).toInt()
@@ -391,7 +403,7 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
     @SuppressLint("ClickTouchListener", "ClickableViewAccessibility")
     private fun updateOverlayLayout() {
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        val settings = com.mhm.speaktowrite.models.SettingsManager(this)
+        val settings = settingsManager
         val isLeftEdge = settings.sliderIsLeftEdge
 
         val micSize = (MIC_DP * dp).toInt()
@@ -690,7 +702,7 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
             val div = View(this).apply {
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
-                    setColor(0x5510B981.toInt())
+                    setColor(0x5510B981)
                 }
                 layoutParams = LinearLayout.LayoutParams((1 * dp).toInt(), LinearLayout.LayoutParams.MATCH_PARENT).apply {
                     setMargins(0, (12 * dp).toInt(), 0, (12 * dp).toInt())
@@ -905,7 +917,7 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
         isDropdownOpen = true
         activeDropdownType = type
 
-        val settings = com.mhm.speaktowrite.models.SettingsManager(this)
+        val settings = settingsManager
 
         val models = if (type == DropdownType.MODELS) TranscriberManager.getInstalledModels(this) else emptyList()
         val prompts = if (type == DropdownType.PROMPTS) settings.prompts else emptyList()
@@ -1221,7 +1233,7 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
 
     private fun onPromptSelected(id: String?, title: String) {
         removeDropdown()
-        val settings = com.mhm.speaktowrite.models.SettingsManager(this)
+        val settings = settingsManager
         if (id == null) {
             settings.cleanupEnabled = false
         } else {
@@ -1245,7 +1257,7 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
                 dividerView?.visibility = View.VISIBLE
                 arrowButton?.visibility = View.VISIBLE
 
-                val settings = com.mhm.speaktowrite.models.SettingsManager(this)
+                val settings = settingsManager
                 val hasValidApiKey = settings.apiKey.isNotBlank() && settings.isApiKeyValid
                 promptArrowButton?.visibility = if (hasValidApiKey) View.VISIBLE else View.GONE
             }
@@ -1340,89 +1352,207 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
             return
         }
 
-        if (TranscriberManager.transcriber == null) {
+        val activeTranscriber = TranscriberManager.transcriber
+        if (activeTranscriber == null) {
             toast("No model loaded — select one from the dropdown")
             return
         }
 
-        val bufSize = AudioRecord.getMinBufferSize(
+        val minBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
         )
-        audioRecord = try {
+        if (minBuf <= 0) {
+            toast("Audio input unavailable")
+            return
+        }
+        val recordBufBytes = maxOf(minBuf * 4, SAMPLE_RATE) // >= 0.5s buffer prevents xruns on low-end CPUs
+
+        val recorder = try {
             AudioRecord(
                 MediaRecorder.AudioSource.MIC, SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, recordBufBytes
             )
         } catch (e: SecurityException) {
             toast("Audio permission denied")
             return
         }
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            recorder.release()
+            toast("Failed to initialize microphone")
+            return
+        }
 
-        pcmStream = ByteArrayOutputStream()
-        audioRecord?.startRecording()
+        isCapturing.set(true)
         enterState(State.RECORDING)
 
-        thread {
-            val buf = ByteArray(bufSize)
-            while (state == State.RECORDING) {
-                val n = audioRecord?.read(buf, 0, buf.size) ?: break
-                if (n > 0) pcmStream?.write(buf, 0, n)
+        val chunkShortsCount = 1280 // 80 ms at 16 kHz
+
+        if (activeTranscriber.isStreaming) {
+            val session = activeTranscriber.createStreamingSession()
+            if (session == null) {
+                recorder.release()
+                isCapturing.set(false)
+                resetState()
+                toast("Streaming session failed")
+                return
             }
+            val channel = Channel<FloatArray>(capacity = 64)
+            activeStreamingSession = session
+            activeStreamingChannel = channel
+            offlineSamplesDeferred = null
+
+            streamingJob = serviceScope.launch(Dispatchers.IO) {
+                try {
+                    for (chunk in channel) {
+                        session.acceptSamples(chunk, SAMPLE_RATE)
+                    }
+                } catch (e: Exception) {
+                    ServiceLogger.e(TAG, "Streaming decode chunk failed: ${e.message}", e)
+                }
+            }
+
+            try {
+                recorder.startRecording()
+            } catch (e: Exception) {
+                isCapturing.set(false)
+                channel.close()
+                session.cancel()
+                activeStreamingSession = null
+                activeStreamingChannel = null
+                recorder.release()
+                resetState()
+                toast("Microphone busy")
+                return
+            }
+
+            Thread({
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
+                val shortBuf = ShortArray(chunkShortsCount)
+                try {
+                    while (isCapturing.get()) {
+                        val read = recorder.read(shortBuf, 0, shortBuf.size)
+                        if (read > 0) {
+                            val floats = FloatArray(read)
+                            for (i in 0 until read) {
+                                floats[i] = shortBuf[i].toFloat() / 32768f
+                            }
+                            channel.trySend(floats)
+                        } else if (read < 0) {
+                            break
+                        }
+                    }
+                } finally {
+                    try { recorder.stop() } catch (_: Exception) {}
+                    try { recorder.release() } catch (_: Exception) {}
+                    channel.close()
+                }
+            }, "STW-StreamCapture").start()
+        } else {
+            val deferred = CompletableDeferred<FloatArray>()
+            offlineSamplesDeferred = deferred
+            activeStreamingSession = null
+            activeStreamingChannel = null
+
+            try {
+                recorder.startRecording()
+            } catch (e: Exception) {
+                isCapturing.set(false)
+                offlineSamplesDeferred = null
+                recorder.release()
+                resetState()
+                toast("Microphone busy")
+                return
+            }
+
+            Thread({
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
+                val shortBuf = ShortArray(chunkShortsCount)
+                val chunks = ArrayList<ShortArray>(64)
+                var totalSamples = 0
+                val maxSamples = SAMPLE_RATE * 300 // 5 min safety cap against unbounded RAM
+                try {
+                    while (isCapturing.get() && totalSamples < maxSamples) {
+                        val read = recorder.read(shortBuf, 0, shortBuf.size)
+                        if (read > 0) {
+                            chunks.add(shortBuf.copyOf(read))
+                            totalSamples += read
+                        } else if (read < 0) {
+                            break
+                        }
+                    }
+                    val flat = FloatArray(totalSamples)
+                    var offset = 0
+                    for (c in chunks) {
+                        for (i in c.indices) {
+                            flat[offset++] = c[i].toFloat() / 32768f
+                        }
+                    }
+                    deferred.complete(flat)
+                } catch (e: Exception) {
+                    deferred.complete(FloatArray(0))
+                } finally {
+                    try { recorder.stop() } catch (_: Exception) {}
+                    try { recorder.release() } catch (_: Exception) {}
+                }
+            }, "STW-AudioCapture").start()
         }
     }
 
     private fun stopAndTranscribe() {
         enterState(State.TRANSCRIBING)
+        isCapturing.set(false)
 
-        audioRecord?.stop()
-        audioRecord?.release()
-        audioRecord = null
+        val streamSession = activeStreamingSession
+        val streamJob = streamingJob
+        val offlineDeferred = offlineSamplesDeferred
+        activeStreamingSession = null
+        activeStreamingChannel = null
+        streamingJob = null
+        offlineSamplesDeferred = null
 
-        val pcm = pcmStream?.toByteArray() ?: ByteArray(0)
-        pcmStream = null
-
-        if (pcm.isEmpty()) {
-            ServiceLogger.w(TAG, "stopAndTranscribe: no audio captured")
-            toast("No audio captured")
-            resetState()
-            return
-        }
-
-        ServiceLogger.d(TAG, "stopAndTranscribe: ${pcm.size} bytes captured, starting transcription")
-
-        // Use serviceScope so this is cancelled if the service is destroyed mid-transcription.
         serviceScope.launch(Dispatchers.IO) {
             try {
-                val floatArray = FloatArray(pcm.size / 2)
-                var i = 0
-                while (i < pcm.size - 1) {
-                    val sample = (pcm[i].toInt() and 0xFF) or (pcm[i + 1].toInt() shl 8)
-                    floatArray[i / 2] = sample.toShort().toFloat() / 32768f
-                    i += 2
+                val activeTranscriber = TranscriberManager.transcriber
+                val rawText = if (streamSession != null) {
+                    streamJob?.join()
+                    streamSession.finish()
+                } else {
+                    val samples = offlineDeferred?.await() ?: FloatArray(0)
+                    if (samples.isEmpty()) {
+                        ServiceLogger.w(TAG, "stopAndTranscribe: no audio captured")
+                        handler.post {
+                            if (instance != null) {
+                                toast("No audio captured")
+                                resetState()
+                            }
+                        }
+                        return@launch
+                    }
+                    ServiceLogger.d(TAG, "stopAndTranscribe: ${samples.size} samples captured")
+                    activeTranscriber?.transcribe(samples, SAMPLE_RATE) ?: ""
                 }
 
-                val settings = com.mhm.speaktowrite.models.SettingsManager(this@SpeakToWriteAccessibilityService)
-                
-                val rawText = TranscriberManager.transcriber?.transcribe(floatArray, SAMPLE_RATE) ?: ""
-                val processedText = com.mhm.speaktowrite.models.LocalVoiceCommandProcessor.process(rawText, settings.customWords)
+                val useFallbackWords = activeTranscriber?.supportsHotwords == false
+                val processedText = com.mhm.speaktowrite.models.LocalVoiceCommandProcessor.process(
+                    input = rawText,
+                    customWords = settingsManager.customWords,
+                    applyCustomWordFallback = useFallbackWords
+                )
                 ServiceLogger.d(TAG, "Transcription result: ${processedText.take(120)}")
 
                 var finalText = processedText
-                if (finalText.isNotBlank()) {
-                    if (settings.cleanupEnabled && settings.apiKey.isNotBlank()) {
-                        val promptText = settings.prompts.find { it.id == settings.selectedPromptId }?.content ?: ""
-                        val cleaned = com.mhm.speaktowrite.models.PostProcessor.process(
-                            text = rawText,
-                            prompt = promptText,
-                            apiKey = settings.apiKey,
-                            model = settings.selectedAiModel
-                        )
-                        if (cleaned != null) finalText = cleaned
-                    }
+                if (finalText.isNotBlank() && settingsManager.cleanupEnabled && settingsManager.apiKey.isNotBlank()) {
+                    val promptText = settingsManager.prompts.find { it.id == settingsManager.selectedPromptId }?.content ?: ""
+                    val cleaned = com.mhm.speaktowrite.models.PostProcessor.process(
+                        text = processedText,
+                        prompt = promptText,
+                        apiKey = settingsManager.apiKey,
+                        model = settingsManager.selectedAiModel
+                    )
+                    if (cleaned != null) finalText = cleaned
                 }
 
                 handler.post {
-                    // Guard: service may have been destroyed while transcription was in flight
                     if (instance == null) {
                         ServiceLogger.w(TAG, "Transcription complete but service was destroyed; discarding result")
                         return@post
@@ -1452,24 +1582,35 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
 
     private fun injectText(text: String) {
         val root = rootInActiveWindow
-        var targetNode: AccessibilityNodeInfo? = null
+        val targetNode: AccessibilityNodeInfo? = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            ?.takeIf { it.isEditable }
+            ?: root?.let { findFocusedNode(it) }
 
-        if (root != null) {
-            targetNode = findFocusedNode(root)
-        }
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val previousClip = if (targetNode != null && targetNode.isEditable) clipboard.primaryClip else null
+
+        val clip = ClipData.newPlainText("SpeakToWrite", text)
+        clipboard.setPrimaryClip(clip)
 
         var success = false
         if (targetNode != null && targetNode.isEditable) {
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val clip = ClipData.newPlainText("SpeakToWrite", text)
-            clipboard.setPrimaryClip(clip)
             success = targetNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
         }
 
-        if (!success) {
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val clip = ClipData.newPlainText("SpeakToWrite", text)
-            clipboard.setPrimaryClip(clip)
+        if (success) {
+            // Restore the user's previous clipboard once the target app completes ACTION_PASTE.
+            if (previousClip != null && previousClip.itemCount > 0) {
+                handler.postDelayed({
+                    try {
+                        val currentLabel = clipboard.primaryClipDescription?.label?.toString()
+                        if (currentLabel == "SpeakToWrite") {
+                            clipboard.setPrimaryClip(previousClip)
+                        }
+                    } catch (_: Exception) {
+                    }
+                }, 400L)
+            }
+        } else {
             toast("Copied to clipboard (no active text field)")
         }
     }
@@ -1519,7 +1660,7 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
 
     /** Pill-shaped background with solid borders matching the matte design states, edge-aware. */
     private fun pillBg(color: Int): GradientDrawable {
-        val settings = com.mhm.speaktowrite.models.SettingsManager(this)
+        val settings = settingsManager
         val isLeftEdge = settings.sliderIsLeftEdge
         val radius = 24 * dp
         val radii = if (isLeftEdge) {
@@ -1577,7 +1718,7 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
         }
         lockScreenReceiver = object : android.content.BroadcastReceiver() {
             override fun onReceive(context: Context, intent: android.content.Intent) {
-                val settings = com.mhm.speaktowrite.models.SettingsManager(context)
+                val settings = settingsManager
                 val showOnLock = settings.showOnLockScreen
                 
                 val km = getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
@@ -1596,7 +1737,12 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
                 }
             }
         }
-        registerReceiver(lockScreenReceiver, filter)
+        ContextCompat.registerReceiver(
+            this,
+            lockScreenReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
     }
 
     private fun unregisterLockScreenReceiver() {
@@ -1614,7 +1760,7 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
         prefListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             ServiceLogger.d(TAG, "Pref changed: $key")
             if (key == "show_on_lock_screen") {
-                val settings = com.mhm.speaktowrite.models.SettingsManager(this)
+                val settings = settingsManager
                 val km = getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
                 val isLocked = km.isKeyguardLocked
                 
