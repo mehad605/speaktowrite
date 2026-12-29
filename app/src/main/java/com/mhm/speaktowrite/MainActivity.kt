@@ -35,6 +35,11 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onResume() {
+        super.onResume()
+        SpeakToWriteAccessibilityService.instance?.ensureForegroundPromoted()
+    }
 }
 
 private fun androidx.compose.ui.graphics.Color.toArgb(): Int =

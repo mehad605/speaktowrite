@@ -63,10 +63,21 @@ class LocalTranscriber private constructor(
         if (samples.isEmpty()) return ""
         return if (offlineRecognizer != null) {
             val trimmed = AudioTrimUtil.trimSilence(samples)
-            if (trimmed.isEmpty()) return ""
+            transcribeTrimmed(trimmed, sampleRate)
+        } else {
+            transcribeTrimmed(samples, sampleRate)
+        }
+    }
+
+    /**
+     * Transcribes pre-trimmed audio samples without re-scanning or re-copying the waveform.
+     */
+    fun transcribeTrimmed(trimmedSamples: FloatArray, sampleRate: Int = 16000): String {
+        if (trimmedSamples.isEmpty()) return ""
+        return if (offlineRecognizer != null) {
             val stream = offlineRecognizer.createStream()
             try {
-                stream.acceptWaveform(trimmed, sampleRate)
+                stream.acceptWaveform(trimmedSamples, sampleRate)
                 offlineRecognizer.decode(stream)
                 offlineRecognizer.getResult(stream).text.trim()
             } finally {
@@ -74,7 +85,7 @@ class LocalTranscriber private constructor(
             }
         } else if (onlineRecognizer != null) {
             val session = createStreamingSession() ?: return ""
-            session.acceptSamples(samples, sampleRate)
+            session.acceptSamples(trimmedSamples, sampleRate)
             session.finish()
         } else {
             ""

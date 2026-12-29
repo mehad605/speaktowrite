@@ -42,8 +42,8 @@ android {
         applicationId = "com.mhm.speaktowrite"
         minSdk = 24
         targetSdk = 36
-        versionCode = envVersionCode ?: 1002000
-        versionName = envVersionName ?: "1.2.0"
+        versionCode = envVersionCode ?: 1002001
+        versionName = envVersionName ?: "1.2.1"
     }
 
     signingConfigs {

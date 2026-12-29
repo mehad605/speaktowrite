@@ -2,6 +2,7 @@ package com.mhm.speaktowrite.models
 
 import android.app.ActivityManager
 import android.content.Context
+import android.os.Build
 import java.io.File
 
 /**
@@ -28,7 +29,11 @@ object DevicePerformanceProfile {
         val isLowRam = (am?.isLowRamDevice == true) || totalRamMb <= LOW_RAM_THRESHOLD_MB
 
         val bigCores = detectBigCoreCount()
-        val threads = if (isLowRam) bigCores.coerceIn(1, 2) else bigCores.coerceIn(2, 4)
+        val totalCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(bigCores)
+        // Empirically verified on Helio G85 (2x A75 + 6x A55, RMX2193):
+        // 4 threads beats 2 threads by 22-37% across both Moonshine v2 and Parakeet 110M
+        // without the tiny-matrix contention seen at 6+ threads or noticeable RAM increase.
+        val threads = if (totalCores >= 6) 4 else bigCores.coerceIn(2, totalCores)
 
         return DeviceProfile(
             totalRamMb = totalRamMb,
@@ -63,9 +68,16 @@ object DevicePerformanceProfile {
         }
     }
 
+    private const val LARGE_MODEL_BYTES = 150L * 1024L * 1024L
+
     /**
      * Selects the optimal sherpa-onnx provider string (with SessionConfig file)
      * based on model total weight size and architecture.
+     *
+     * Verified directly on RMX2193 (ARMv8.2-A asimddp):
+     * - `force_spinning_stop=1` + `intra_op.spin_duration_us=100` matches full-spin speed
+     *   while reducing idle worker CPU ticks to 0 between utterances.
+     * - Keeping KleidiAI active yields ~30-40% faster inference than disabling it.
      */
     fun buildProviderString(
         context: Context,
@@ -75,35 +87,48 @@ object DevicePerformanceProfile {
     ): String {
         val cfgDir = File(context.filesDir, "ort_cfg").apply { mkdirs() }
         val isTiny = totalModelBytes in 1L until TINY_MODEL_BYTES
+        val isLarge = totalModelBytes >= LARGE_MODEL_BYTES
+        val commonSessionFlags =
+            "SessionConfig.session.force_spinning_stop=1\n" +
+                "SessionConfig.session.intra_op.spin_duration_us=100\n" +
+                "SessionConfig.session.inter_op.allow_spinning=0\n" +
+                "SessionConfig.session.set_denormal_as_zero=1\n"
 
         if (preferXnnpack && isTiny) {
-            // Tiny Moonshine v2 models benefit from XNNPACK and fit easily with prepacking enabled.
             val cfg = File(cfgDir, "xnnpack_tiny.cfg")
             writeIfChanged(
                 cfg,
-                "intra_op_num_threads=$threads\n" +
-                    "SessionConfig.session.intra_op.allow_spinning=0\n"
+                "intra_op_num_threads=$threads\n" + commonSessionFlags
             )
             return "xnnpack:${cfg.absolutePath}"
         }
 
-        if (isTiny) {
-            val cfg = File(cfgDir, "cpu_tiny.cfg")
-            writeIfChanged(cfg, "SessionConfig.session.intra_op.allow_spinning=0\n")
+        if (!isLarge) {
+            val cfg = File(cfgDir, "cpu_fast.cfg")
+            writeIfChanged(cfg, commonSessionFlags)
             return "cpu:${cfg.absolutePath}"
         }
 
-        // For >= 65 MB models (Parakeet, Whisper, SenseVoice, Qwen3, etc.):
-        // Disable ORT 1.28.2 KleidiAI / MLAS weight prepacking to prevent 2x-3x private heap blowup
-        // (verified in k2-fsa/sherpa-onnx#4557 and local Parakeet 110M benchmarks).
-        val lowRamCfg = File(cfgDir, "cpu_low_ram.cfg")
+        // For >= 150 MB models (SenseVoice, Parakeet 0.6B, Whisper Base, etc.),
+        // disable ORT prepacking to reduce private arena overhead on <= 4 GB phones
+        // while keeping KleidiAI dot-product kernels active.
+        val largeCfg = File(cfgDir, "cpu_large_low_ram.cfg")
         writeIfChanged(
-            lowRamCfg,
-            "SessionConfig.session.disable_prepacking=1\n" +
-                "SessionConfig.mlas.disable_kleidiai=1\n" +
-                "SessionConfig.session.intra_op.allow_spinning=0\n"
+            largeCfg,
+            "SessionConfig.session.disable_prepacking=1\n" + commonSessionFlags
         )
-        return "cpu:${lowRamCfg.absolutePath}"
+        return "cpu:${largeCfg.absolutePath}"
+    }
+
+    /**
+     * Returns true when the OS / OEM ROM (e.g. ColorOS / RealmeUI) has restricted
+     * background execution (`RUN_ANY_IN_BACKGROUND = ignore`), which blocks
+     * AccessibilityService.startForeground() even when Doze whitelist is granted.
+     */
+    fun isBackgroundRestricted(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        return am?.isBackgroundRestricted == true
     }
 
     private fun writeIfChanged(file: File, content: String) {

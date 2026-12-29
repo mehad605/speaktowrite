@@ -52,6 +52,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.mhm.speaktowrite.SpeakToWriteAccessibilityService
+import com.mhm.speaktowrite.models.DevicePerformanceProfile
 import com.mhm.speaktowrite.models.MODEL_CATALOG
 import com.mhm.speaktowrite.models.Model
 import com.mhm.speaktowrite.models.ModelDownloader
@@ -110,6 +111,9 @@ fun MainScreen(modifier: Modifier = Modifier) {
                 ?.isIgnoringBatteryOptimizations(context.packageName) == false
         )
     }
+    var isBackgroundRestricted by remember {
+        mutableStateOf(DevicePerformanceProfile.isBackgroundRestricted(context))
+    }
 
     val audioPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -122,6 +126,8 @@ fun MainScreen(modifier: Modifier = Modifier) {
                 hasAccessibilityPermission = SpeakToWriteAccessibilityService.isEnabled(context)
                 isBatteryOptimized = (context.getSystemService(PowerManager::class.java))
                     ?.isIgnoringBatteryOptimizations(context.packageName) == false
+                isBackgroundRestricted = DevicePerformanceProfile.isBackgroundRestricted(context)
+                SpeakToWriteAccessibilityService.instance?.ensureForegroundPromoted()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -388,6 +394,7 @@ fun MainScreen(modifier: Modifier = Modifier) {
                     hasAudio = hasAudioPermission,
                     hasAccessibility = hasAccessibilityPermission,
                     isBatteryOptimized = isBatteryOptimized,
+                    isBackgroundRestricted = isBackgroundRestricted,
                     showOnLockScreen = showOnLockScreen,
                     onShowOnLockScreenToggle = {
                         showOnLockScreen = it
@@ -424,6 +431,14 @@ fun MainScreen(modifier: Modifier = Modifier) {
                             // Fallback: some OEMs block the direct intent; open battery settings.
                             context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                         }
+                    },
+                    onBackgroundRestrictedClick = {
+                        context.startActivity(
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:${context.packageName}")
+                            )
+                        )
                     },
                 )
 

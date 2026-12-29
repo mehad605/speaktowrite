@@ -41,6 +41,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import android.content.ClipData
 import android.content.ClipboardManager
+import com.mhm.speaktowrite.models.AudioTrimUtil
 import com.mhm.speaktowrite.models.LocalTranscriber
 import com.mhm.speaktowrite.models.SettingsManager
 import com.mhm.speaktowrite.models.TranscriberManager
@@ -154,6 +155,8 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
     private var observeJob: Job? = null
     private var lockScreenReceiver: android.content.BroadcastReceiver? = null
     private var prefListener: android.content.SharedPreferences.OnSharedPreferenceChangeListener? = null
+    @Volatile
+    private var isForegroundPromoted = false
 
     // ── Lifecycle-bound coroutine scope ────────────────────────────────
     // Using SupervisorJob so one child failure doesn't cancel the whole scope.
@@ -249,12 +252,36 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
             .setVisibility(NotificationCompat.VISIBILITY_SECRET) // hidden on lock screen
             .build()
 
-        startForeground(NOTIFICATION_ID, notification)
-        ServiceLogger.i(TAG, "promoteForeground() — process elevated to foreground-service tier")
+        try {
+            startForeground(NOTIFICATION_ID, notification)
+            isForegroundPromoted = true
+            ServiceLogger.i(TAG, "promoteForeground() — process elevated to foreground-service tier")
+        } catch (e: Exception) {
+            ServiceLogger.w(
+                TAG,
+                "promoteForeground() deferred by OS/OEM restriction: ${e.javaClass.simpleName} — ${e.message}"
+            )
+        }
+    }
+
+    /**
+     * Retries foreground-service promotion when the app is in foreground or
+     * when the user explicitly interacts with the service, in case initial
+     * background promotion was blocked by OEM background restrictions.
+     */
+    fun ensureForegroundPromoted() {
+        if (!isForegroundPromoted) {
+            handler.post {
+                if (!isForegroundPromoted && instance != null) {
+                    promoteForeground()
+                }
+            }
+        }
     }
 
     override fun onDestroy() {
         ServiceLogger.w(TAG, "onDestroy() — service is being torn down")
+        isForegroundPromoted = false
         instance = null
         // Step down from foreground before tearing down (best-effort — if the
         // OS is hard-killing us this may not run, which is fine).
@@ -1352,6 +1379,10 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
             return
         }
 
+        if (!isForegroundPromoted) {
+            promoteForeground()
+        }
+
         val activeTranscriber = TranscriberManager.transcriber
         if (activeTranscriber == null) {
             toast("No model loaded — select one from the dropdown")
@@ -1367,17 +1398,26 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
         }
         val recordBufBytes = maxOf(minBuf * 4, SAMPLE_RATE) // >= 0.5s buffer prevents xruns on low-end CPUs
 
-        val recorder = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.MIC, SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, recordBufBytes
-            )
+        var recorder: AudioRecord? = null
+        try {
+            // Prefer VOICE_RECOGNITION (raw/unprocessed mic path without hardware AGC/NS latency);
+            // fall back to standard MIC if a device HAL rejects VOICE_RECOGNITION.
+            for (source in intArrayOf(MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC)) {
+                val candidate = AudioRecord(
+                    source, SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, recordBufBytes
+                )
+                if (candidate.state == AudioRecord.STATE_INITIALIZED) {
+                    recorder = candidate
+                    break
+                }
+                candidate.release()
+            }
         } catch (e: SecurityException) {
             toast("Audio permission denied")
             return
         }
-        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            recorder.release()
+        if (recorder == null) {
             toast("Failed to initialize microphone")
             return
         }
@@ -1396,7 +1436,7 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
                 toast("Streaming session failed")
                 return
             }
-            val channel = Channel<FloatArray>(capacity = 64)
+            val channel = Channel<FloatArray>(capacity = 256)
             activeStreamingSession = session
             activeStreamingChannel = channel
             offlineSamplesDeferred = null
@@ -1428,13 +1468,14 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
             Thread({
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
                 val shortBuf = ShortArray(chunkShortsCount)
+                val invShortMax = 1.0f / 32768.0f
                 try {
                     while (isCapturing.get()) {
                         val read = recorder.read(shortBuf, 0, shortBuf.size)
                         if (read > 0) {
                             val floats = FloatArray(read)
                             for (i in 0 until read) {
-                                floats[i] = shortBuf[i].toFloat() / 32768f
+                                floats[i] = shortBuf[i].toFloat() * invShortMax
                             }
                             channel.trySend(floats)
                         } else if (read < 0) {
@@ -1480,15 +1521,9 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
                             break
                         }
                     }
-                    val flat = FloatArray(totalSamples)
-                    var offset = 0
-                    for (c in chunks) {
-                        for (i in c.indices) {
-                            flat[offset++] = c[i].toFloat() / 32768f
-                        }
-                    }
-                    deferred.complete(flat)
+                    deferred.complete(AudioTrimUtil.trimSilenceChunks(chunks, totalSamples))
                 } catch (e: Exception) {
+                    chunks.clear()
                     deferred.complete(FloatArray(0))
                 } finally {
                     try { recorder.stop() } catch (_: Exception) {}
@@ -1519,17 +1554,11 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
                 } else {
                     val samples = offlineDeferred?.await() ?: FloatArray(0)
                     if (samples.isEmpty()) {
-                        ServiceLogger.w(TAG, "stopAndTranscribe: no audio captured")
-                        handler.post {
-                            if (instance != null) {
-                                toast("No audio captured")
-                                resetState()
-                            }
-                        }
-                        return@launch
+                        ""
+                    } else {
+                        ServiceLogger.d(TAG, "stopAndTranscribe: ${samples.size} trimmed samples")
+                        activeTranscriber?.transcribeTrimmed(samples, SAMPLE_RATE) ?: ""
                     }
-                    ServiceLogger.d(TAG, "stopAndTranscribe: ${samples.size} samples captured")
-                    activeTranscriber?.transcribe(samples, SAMPLE_RATE) ?: ""
                 }
 
                 val useFallbackWords = activeTranscriber?.supportsHotwords == false
@@ -1586,8 +1615,35 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
             ?.takeIf { it.isEditable }
             ?: root?.let { findFocusedNode(it) }
 
+        if (targetNode != null && targetNode.isEditable) {
+            val isFieldEmpty = targetNode.text.isNullOrEmpty() ||
+                (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O && targetNode.isShowingHintText)
+            if (isFieldEmpty) {
+                val args = android.os.Bundle().apply {
+                    putCharSequence(
+                        AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                        text
+                    )
+                }
+                if (targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                    return
+                }
+            }
+        }
+
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val previousClip = if (targetNode != null && targetNode.isEditable) clipboard.primaryClip else null
+        // Android 10 (API 29)+ blocks background/unfocused apps from reading clipboard contents,
+        // so only snapshot/restore previousClip on Android 9 and below to avoid Binder denial noise.
+        val canRestoreClipboard = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q
+        val previousClip = if (canRestoreClipboard && targetNode != null && targetNode.isEditable) {
+            try {
+                clipboard.primaryClip
+            } catch (_: Exception) {
+                null
+            }
+        } else {
+            null
+        }
 
         val clip = ClipData.newPlainText("SpeakToWrite", text)
         clipboard.setPrimaryClip(clip)
@@ -1599,7 +1655,7 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
 
         if (success) {
             // Restore the user's previous clipboard once the target app completes ACTION_PASTE.
-            if (previousClip != null && previousClip.itemCount > 0) {
+            if (canRestoreClipboard && previousClip != null && previousClip.itemCount > 0) {
                 handler.postDelayed({
                     try {
                         val currentLabel = clipboard.primaryClipDescription?.label?.toString()
@@ -1741,7 +1797,7 @@ class SpeakToWriteAccessibilityService : AccessibilityService() {
             this,
             lockScreenReceiver,
             filter,
-            ContextCompat.RECEIVER_NOT_EXPORTED
+            ContextCompat.RECEIVER_EXPORTED
         )
     }
 

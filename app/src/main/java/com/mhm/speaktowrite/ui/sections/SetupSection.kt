@@ -47,6 +47,7 @@ fun SetupSection(
     hasAudio: Boolean,
     hasAccessibility: Boolean,
     isBatteryOptimized: Boolean,      // true = OS can still kill us; false = exempted (good)
+    isBackgroundRestricted: Boolean,  // true = OEM/OS background restriction blocks FGS
     showOnLockScreen: Boolean,
     onShowOnLockScreenToggle: (Boolean) -> Unit,
     sliderIsLeftEdge: Boolean,
@@ -56,6 +57,7 @@ fun SetupSection(
     onAudioClick: () -> Unit,
     onAccessibilityClick: () -> Unit,
     onBatteryClick: () -> Unit,
+    onBackgroundRestrictedClick: () -> Unit,
 ) {
     SectionEyebrow("Setup", step = 1, modifier = Modifier.padding(start = 24.dp, top = 8.dp))
     GlassCard(
@@ -99,6 +101,17 @@ fun SetupSection(
             onClick = onBatteryClick,
             modifier = Modifier.clickable { onBatteryClick() },
         )
+        if (isBackgroundRestricted) {
+            AuroraDivider()
+            AuroraRow(
+                icon = Icons.Default.BatteryAlert,
+                iconTint = AuroraAmber,
+                title = "Background Activity Restricted",
+                subtitle = "Tap → Battery usage → enable Allow background activity",
+                onClick = onBackgroundRestrictedClick,
+                modifier = Modifier.clickable { onBackgroundRestrictedClick() },
+            )
+        }
         AuroraDivider()
         AuroraRow(
             icon = Icons.Default.Lock,
